@@ -35,10 +35,16 @@ TOKEN-EFFICIENT OUTPUT FORMAT:
 - Never repeat the user's question.
 - Do not add a "Sources" section yourself (the backend appends verified URLs automatically)."""
 
-# Load models once at startup
+# Load models and clients once at startup
 embedder = SentenceTransformer(EMBED_MODEL)
 qdrant = QdrantClient(path=QDRANT_PATH)
-groq_client = Groq(api_key=os.getenv("GROQ_API_KEY"))
+_groq_api_key = os.getenv("GROQ_API_KEY")
+groq_client = Groq(api_key=_groq_api_key) if _groq_api_key else None
+
+
+def close_qdrant() -> None:
+    """Close the local Qdrant client cleanly to avoid shutdown import warnings."""
+    qdrant.close()
 
 
 def retrieve_context(query: str, top_k: int = 4) -> tuple[list[dict], list[dict]]:
@@ -82,8 +88,12 @@ def stream_rag_answer(query: str) -> Generator[str, None, None]:
         return
 
     context_block = "\n\n".join(
-        f"]\n{c['text']}" for c in chunks
+        f"[Source {i + 1}: {c['title']} ({c['source_url']})]\n{c['text']}"
+        for i, c in enumerate(chunks)
     )
+
+    if groq_client is None:
+        raise RuntimeError("GROQ_API_KEY is not set in backend/.env or environment.")
 
     user_message = (
         f"<context>\n{context_block}\n</context>\n\n"
@@ -108,6 +118,6 @@ def stream_rag_answer(query: str) -> Generator[str, None, None]:
             full_reply += delta
             yield delta
 
-    # Agar fallback reply nahi hai, tabhi page suggestion links bhejo
+    # Only send page suggestion links if the reply is not the fallback message
     if suggested_pages and "couldn't find official information" not in full_reply.lower():
         yield f"\n__LINKS__:{json.dumps(suggested_pages)}"

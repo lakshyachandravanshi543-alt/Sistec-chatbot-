@@ -1,0 +1,11 @@
+fastapi
+uvicorn
+qdrant-client
+sentence-transformers
+groq
+beautifulsoup4
+pypdf
+slowapi
+python-dotenv
+requests
+httpx

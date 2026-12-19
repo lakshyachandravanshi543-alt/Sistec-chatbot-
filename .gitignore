@@ -1,5 +1,6 @@
-﻿.env
+.env
 backend/.env
 data/
 __pycache__/
 *.pyc
+.venv/
