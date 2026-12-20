@@ -1,5 +1,6 @@
 import json
 import os
+import re
 from typing import Generator
 from dotenv import load_dotenv
 from groq import Groq
@@ -12,7 +13,16 @@ QDRANT_PATH = os.path.join("data", "qdrant_db")
 COLLECTION_NAME = "sistec_docs"
 EMBED_MODEL = "all-MiniLM-L6-v2"
 GROQ_MODEL = "openai/gpt-oss-120b"
-SCORE_THRESHOLD = 0.42  # Tune this once we run golden_dataset.json
+SCORE_THRESHOLD = 0.25
+CANDIDATE_LIMIT = 20
+TOP_K_CHUNKS = 5
+
+STOPWORDS = {
+    "a", "an", "and", "are", "as", "at", "be", "by", "can", "do", "does",
+    "for", "from", "hai", "how", "in", "is", "it", "ka", "ke", "ki", "kya",
+    "me", "my", "of", "on", "or", "that", "the", "this", "to", "was", "were",
+    "what", "when", "where", "which", "who", "with", "you", "your",
+}
 
 FALLBACK_MSG = (
     "I couldn't find official information on that from the SISTec GN website. "
@@ -47,20 +57,53 @@ def close_qdrant() -> None:
     qdrant.close()
 
 
-def retrieve_context(query: str, top_k: int = 4) -> tuple[list[dict], list[dict]]:
+def _extract_keywords(text: str) -> set[str]:
+    """Extract normalized non-stopword alphanumeric tokens for keyword reranking."""
+    tokens = set(re.findall(r"[a-z0-9]+", text.lower()))
+    return {t for t in tokens if len(t) > 1 and t not in STOPWORDS}
+
+
+def retrieve_context(query: str, top_k: int = TOP_K_CHUNKS) -> tuple[list[dict], list[dict]]:
     q_vec = embedder.encode(query).tolist()
     hits = qdrant.query_points(
         collection_name=COLLECTION_NAME,
         query=q_vec,
-        limit=top_k,
+        limit=CANDIDATE_LIMIT,
         score_threshold=SCORE_THRESHOLD,
     ).points
+
+    query_keywords = _extract_keywords(query)
+    reranked: list[tuple[float, object]] = []
+
+    for hit in hits:
+        payload = hit.payload
+        url = payload["source_url"]
+        title = payload["title"]
+        text = payload["text"]
+        content_type = payload.get("content_type", "pdf" if url.lower().endswith(".pdf") else "html")
+
+        score = float(hit.score)
+        if content_type == "html":
+            score += 0.05
+
+        if query_keywords:
+            doc_tokens = set(re.findall(r"[a-z0-9]+", f"{title} {text}".lower()))
+            title_tokens = set(re.findall(r"[a-z0-9]+", title.lower()))
+            overlap = len(query_keywords & doc_tokens)
+            title_overlap = len(query_keywords & title_tokens)
+            score += 0.15 * (overlap / len(query_keywords))
+            if title_overlap > 0:
+                score += 0.05
+
+        reranked.append((score, hit))
+
+    reranked.sort(key=lambda item: item[0], reverse=True)
 
     chunks = []
     seen_urls = set()
     suggested_pages = []
 
-    for hit in hits:
+    for rerank_score, hit in reranked[:top_k]:
         payload = hit.payload
         url = payload["source_url"]
         title = payload["title"]
@@ -69,7 +112,7 @@ def retrieve_context(query: str, top_k: int = 4) -> tuple[list[dict], list[dict]
             "text": payload["text"],
             "source_url": url,
             "title": title,
-            "score": round(hit.score, 3),
+            "score": round(rerank_score, 3),
         })
 
         # Max 3 unique page suggestions

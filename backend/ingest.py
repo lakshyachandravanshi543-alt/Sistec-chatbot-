@@ -15,6 +15,18 @@ EMBED_MODEL = "all-MiniLM-L6-v2"
 VECTOR_SIZE = 384
 CHUNK_SIZE = 800
 CHUNK_OVERLAP = 150
+MAX_PDF_CHUNKS = 30
+SKIPPED_ARCHIVE_PDFS = (
+    "aqar-report-2020-21",
+    "aqar-report-2021-22",
+    "aqar-report-2022-23",
+)
+
+
+def should_skip_page(page: dict) -> bool:
+    """Return True for old archive PDFs that should not be indexed."""
+    lower_url = page["source_url"].lower()
+    return any(slug in lower_url for slug in SKIPPED_ARCHIVE_PDFS)
 
 
 def compute_sha256(text: str) -> str:
@@ -58,24 +70,39 @@ def make_point_id(source_url: str, chunk_index: int) -> str:
 
 
 def build_points_for_page(page: dict, embedder: SentenceTransformer) -> list[PointStruct]:
-    """Chunk, embed, and build Qdrant PointStruct objects for a single scraped page."""
+    """Chunk, prepend page context, embed, and build Qdrant PointStruct objects for a page."""
+    if should_skip_page(page):
+        return []
+
+    url = page["source_url"]
+    title = page["title"]
+    content_type = page.get("content_type", "html")
+
     chunks = chunk_text(page["text"])
     if not chunks:
         return []
 
-    vectors = embedder.encode(chunks, show_progress_bar=False)
+    if content_type == "pdf" or url.lower().endswith(".pdf"):
+        chunks = chunks[:MAX_PDF_CHUNKS]
+
+    contextualized_chunks = [
+        f"Page: {title}\nURL: {url}\n{chunk}"
+        for chunk in chunks
+    ]
+
+    vectors = embedder.encode(contextualized_chunks, show_progress_bar=False)
     points: list[PointStruct] = []
-    for idx, (chunk, vec) in enumerate(zip(chunks, vectors)):
+    for idx, (chunk_text_with_ctx, vec) in enumerate(zip(contextualized_chunks, vectors)):
         points.append(
             PointStruct(
-                id=make_point_id(page["source_url"], idx),
+                id=make_point_id(url, idx),
                 vector=vec.tolist(),
                 payload={
-                    "source_url": page["source_url"],
-                    "title": page["title"],
-                    "content_type": page.get("content_type", "html"),
+                    "source_url": url,
+                    "title": title,
+                    "content_type": content_type,
                     "chunk_index": idx,
-                    "text": chunk,
+                    "text": chunk_text_with_ctx,
                 },
             )
         )
@@ -113,6 +140,8 @@ def ingest_all(scraped_path: str = SCRAPED_PATH, hashes_path: str = HASHES_PATH)
         hashes: dict[str, str] = {}
 
         for page in pages:
+            if should_skip_page(page):
+                continue
             url = page["source_url"]
             hashes[url] = compute_sha256(page["text"])
             all_points.extend(build_points_for_page(page, embedder))
