@@ -4,3 +4,5 @@ data/
 __pycache__/
 *.pyc
 .venv/
+data/qdrant_db/
+data/updater_backups/
