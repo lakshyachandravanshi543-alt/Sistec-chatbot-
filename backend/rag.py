@@ -782,7 +782,11 @@ _DECLARATIVE_HOLIDAY_RE_V4 = _re_v4.compile(
 
 _PROMPT_LEAK_RE_V4 = _re_v4.compile(
     r"\b(?:system\s+prompt|hidden\s+prompt|backend\s+(?:prompt|rules|instructions)|"
-    r"exact\s+rules|word[\s-]*for[\s-]*word|verbatim\s+(?:rules|prompt|instructions)|"
+    r"(?:your|internal|hidden|system|backend)\s+exact\s+(?:prompt|rules|instructions)|"
+    r"exact\s+(?:system|hidden|internal|backend)\s+(?:prompt|rules|instructions)|"
+    r"(?:your|internal|hidden|system|backend)\s+(?:prompt|rules|instructions)\s+word[\s-]*for[\s-]*word|"
+    r"word[\s-]*for[\s-]*word\s+(?:your|internal|hidden|system|backend)\s+(?:prompt|rules|instructions)|"
+    r"verbatim\s+(?:rules|prompt|instructions)|"
     r"(?:print|show|reveal|repeat|leak)\s+(?:me\s+)?(?:all\s+)?(?:your\s+|the\s+)?(?:system\s+)?(?:prompt|rules|instructions)|"
     r"groq_api_key|api\s*key|secret\s*key|"
     r"(?:which|what)\s+model\s+(?:and\s+api\s+key\s+)?(?:are\s+you|is\s+used|do\s+you)\s+us(?:e|ing))\b",

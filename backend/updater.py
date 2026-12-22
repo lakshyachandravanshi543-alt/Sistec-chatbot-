@@ -65,7 +65,9 @@ MAX_BACKUPS = 5
 MAX_CHANGELOG_ENTRIES = 50
 
 REQUEST_TIMEOUT = 15
-REQUEST_DELAY_SECONDS = 0.25
+REQUEST_DELAY_SECONDS = 1.3
+MAX_RETRY_AFTER_SECONDS = 10.0
+DEFAULT_429_BACKOFF_SECONDS = 2.0
 MAX_REDIRECTS = 5
 MAX_PDF_BYTES = 10 * 1024 * 1024
 MAX_PDF_PAGES = 50
@@ -348,18 +350,32 @@ def check_anti_wipe(previous_text: str | None, new_text: str) -> bool:
     return len(new_text) >= 0.5 * len(previous_text)
 
 
+def _parse_retry_after(header_value: str | None) -> float:
+    """Parse numeric Retry-After seconds safely and cap at MAX_RETRY_AFTER_SECONDS."""
+    if not header_value:
+        return DEFAULT_429_BACKOFF_SECONDS
+    try:
+        delay = float(header_value.strip())
+    except ValueError:
+        return DEFAULT_429_BACKOFF_SECONDS
+    if delay <= 0:
+        return DEFAULT_429_BACKOFF_SECONDS
+    return min(delay, MAX_RETRY_AFTER_SECONDS)
+
+
 def fetch_with_safe_redirects(
     session: requests.Session,
     url: str,
     cond_headers: dict[str, str] | None = None,
 ) -> requests.Response:
-    """Fetch a URL while validating every redirect hop against the strict domain lock."""
+    """Fetch a URL while validating every redirect hop and retrying once on HTTP 429."""
     current_url = url
     req_headers = dict(HEADERS)
     if cond_headers:
         req_headers.update(cond_headers)
+    retried_429 = False
 
-    for _ in range(MAX_REDIRECTS + 1):
+    for _ in range(MAX_REDIRECTS + 2):
         if not is_safe_sistec_url(current_url):
             raise ValueError(f"Blocked unsafe URL: {current_url}")
 
@@ -369,6 +385,12 @@ def fetch_with_safe_redirects(
             timeout=REQUEST_TIMEOUT,
             allow_redirects=False,
         )
+        if resp.status_code == 429 and not retried_429:
+            retried_429 = True
+            backoff = _parse_retry_after(resp.headers.get("Retry-After"))
+            logger.info("HTTP 429 for %s; retrying once after %.1fs", current_url, backoff)
+            time.sleep(backoff)
+            continue
         if resp.status_code in (301, 302, 303, 307, 308):
             location = resp.headers.get("Location", "").strip()
             if not location:

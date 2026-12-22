@@ -1,6 +1,7 @@
 import asyncio
 from contextlib import asynccontextmanager
 import hmac
+import logging
 import os
 from pathlib import Path
 from typing import Literal
@@ -82,6 +83,15 @@ def health_check() -> dict[str, str]:
     return {"status": "ok"}
 
 
+def safe_stream(query: str, history: list[dict]):
+    """Wrap stream_rag_answer so internal exceptions are logged, never leaked to clients."""
+    try:
+        yield from stream_rag_answer(query, history=history)
+    except Exception:
+        logging.exception("Error while streaming RAG answer")
+        yield "Sorry, abhi jawab generate karne me issue aa gaya. Please thodi der baad try karo."
+
+
 @app.post("/chat")
 @limiter.limit("20/minute")
 def chat_endpoint(request: Request, payload: ChatRequest) -> StreamingResponse:
@@ -97,7 +107,7 @@ def chat_endpoint(request: Request, payload: ChatRequest) -> StreamingResponse:
     ]
 
     return StreamingResponse(
-        stream_rag_answer(result, history=safe_history),
+        safe_stream(result, safe_history),
         media_type="text/plain; charset=utf-8",
     )
 
@@ -331,36 +341,14 @@ FALLBACK_HTML = r"""<!DOCTYPE html>
 </html>
 """
 
-SKIP_DIRS = {".git", "node_modules", "data", "__pycache__", ".venv", "venv", "env", "backend"}
+FRONTEND_INDEX = BASE_DIR / "frontend" / "index.html"
 
 
-def _find_static_index() -> Path | None:
-    for path in BASE_DIR.rglob("index.html"):
-        rel_parts = set(path.relative_to(BASE_DIR).parts[:-1])
-        if rel_parts & SKIP_DIRS:
-            continue
-        content = path.read_text(encoding="utf-8", errors="ignore")
-        if "/src/main." in content:
-            continue
-        return path
-    return None
-
-
-index_file = _find_static_index()
-if index_file is not None:
-    print(f"[UI] Serving {index_file}")
-    if index_file.parent == BASE_DIR:
-        @app.get("/")
-        def serve_index() -> FileResponse:
-            return FileResponse(index_file)
-    else:
-        app.mount("/", StaticFiles(directory=index_file.parent, html=True), name="frontend")
-else:
-    print("[UI] No built index.html found -> serving built-in chat UI at http://127.0.0.1:8000")
-
-    @app.get("/", response_class=HTMLResponse)
-    def serve_builtin_ui() -> HTMLResponse:
-        return HTMLResponse(FALLBACK_HTML)
+@app.get("/")
+def serve_root():
+    if FRONTEND_INDEX.is_file():
+        return FileResponse(FRONTEND_INDEX)
+    return HTMLResponse(FALLBACK_HTML)
 
 
 if __name__ == "__main__":
