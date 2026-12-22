@@ -1,11 +1,14 @@
+import asyncio
 from contextlib import asynccontextmanager
+import hmac
 import os
 from pathlib import Path
+from typing import Literal
 
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import Depends, FastAPI, Header, HTTPException, Request, status
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, HTMLResponse, StreamingResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 from slowapi import Limiter, _rate_limit_exceeded_handler
@@ -14,6 +17,15 @@ from slowapi.util import get_remote_address
 
 from backend.guardrails import validate_query
 from backend.rag import close_qdrant, stream_rag_answer
+from backend.updater import (
+    get_update_status,
+    is_auto_update_enabled,
+    is_safe_sistec_url,
+    is_update_running,
+    rollback_last_update,
+    run_update,
+    scheduler_loop,
+)
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 load_dotenv(BASE_DIR / "backend" / ".env")
@@ -21,10 +33,19 @@ load_dotenv(BASE_DIR / "backend" / ".env")
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    """Manage application startup and clean Qdrant shutdown."""
+    """Manage application startup, background auto-updater, and clean Qdrant shutdown."""
+    updater_task: asyncio.Task | None = None
+    if is_auto_update_enabled():
+        updater_task = asyncio.create_task(scheduler_loop())
     try:
         yield
     finally:
+        if updater_task is not None:
+            updater_task.cancel()
+            try:
+                await updater_task
+            except asyncio.CancelledError:
+                pass
         close_qdrant()
 
 
@@ -79,6 +100,59 @@ def chat_endpoint(request: Request, payload: ChatRequest) -> StreamingResponse:
         stream_rag_answer(result, history=safe_history),
         media_type="text/plain; charset=utf-8",
     )
+
+
+class AdminUpdateRequest(BaseModel):
+    tier: Literal["all", "fast", "medium", "slow"] = "all"
+    url: str | None = None
+
+
+def verify_admin_key(x_admin_key: str | None = Header(default=None, alias="X-Admin-Key")) -> None:
+    """Validate X-Admin-Key header using constant-time comparison; fail closed if unconfigured."""
+    expected_key = os.getenv("ADMIN_API_KEY", "")
+    if not expected_key:
+        raise HTTPException(status_code=503, detail="Admin API is disabled.")
+    if not x_admin_key or not hmac.compare_digest(x_admin_key, expected_key):
+        raise HTTPException(status_code=401, detail="Invalid or missing admin key.")
+
+
+@app.post("/admin/update", status_code=status.HTTP_202_ACCEPTED, dependencies=[Depends(verify_admin_key)])
+async def admin_trigger_update(payload: AdminUpdateRequest | None = None) -> JSONResponse:
+    """Trigger a background website update for a tier or single validated URL."""
+    req = payload or AdminUpdateRequest()
+    if req.url and not is_safe_sistec_url(req.url):
+        raise HTTPException(status_code=400, detail="URL rejected by sistecgn.ac.in domain lock.")
+    if is_update_running():
+        raise HTTPException(status_code=409, detail="An update job is already in progress.")
+
+    asyncio.create_task(asyncio.to_thread(run_update, req.tier, req.url, False))
+    return JSONResponse(
+        status_code=status.HTTP_202_ACCEPTED,
+        content={
+            "status": "accepted",
+            "tier": req.tier,
+            "url": req.url,
+        },
+    )
+
+
+@app.get("/admin/update-status", dependencies=[Depends(verify_admin_key)])
+def admin_update_status() -> dict:
+    """Return updater status, schedules, tracked URL count, and recent changelog."""
+    return get_update_status()
+
+
+@app.post("/admin/rollback", dependencies=[Depends(verify_admin_key)])
+async def admin_rollback() -> dict:
+    """Rollback the latest update snapshot into scraped_pages.json and Qdrant."""
+    if is_update_running():
+        raise HTTPException(status_code=409, detail="Cannot rollback while an update is running.")
+    result = await asyncio.to_thread(rollback_last_update)
+    if result.get("status") == "conflict":
+        raise HTTPException(status_code=409, detail=result.get("message", "Conflict"))
+    if result.get("status") == "not_found":
+        raise HTTPException(status_code=404, detail=result.get("message", "No backup found"))
+    return result
 
 
 FALLBACK_HTML = r"""<!DOCTYPE html>

@@ -1,5 +1,6 @@
 import json
 import os
+import threading
 from typing import Generator
 from dotenv import load_dotenv
 from groq import Groq
@@ -38,13 +39,16 @@ TOKEN-EFFICIENT OUTPUT FORMAT:
 # Load models and clients once at startup
 embedder = SentenceTransformer(EMBED_MODEL)
 qdrant = QdrantClient(path=QDRANT_PATH)
+embedder_lock = threading.Lock()
+qdrant_lock = threading.RLock()
 _groq_api_key = os.getenv("GROQ_API_KEY")
 groq_client = Groq(api_key=_groq_api_key) if _groq_api_key else None
 
 
 def close_qdrant() -> None:
     """Close the local Qdrant client cleanly to avoid shutdown import warnings."""
-    qdrant.close()
+    with qdrant_lock:
+        qdrant.close()
 
 
 import re
@@ -165,34 +169,35 @@ def _raw_tokens(text: str) -> list[str]:
 
 def _get_all_chunks() -> list[dict]:
     global _ALL_CHUNKS_CACHE, _IDF_CACHE
-    if not _ALL_CHUNKS_CACHE:
-        offset = None
-        df: dict[str, int] = {}
-        while True:
-            pts, offset = qdrant.scroll(
-                collection_name=COLLECTION_NAME,
-                limit=200,
-                offset=offset,
-                with_payload=True,
-                with_vectors=False,
-            )
-            for pt in pts:
-                text_l = pt.payload.get("text", "").lower()
-                title_url_l = f"{pt.payload.get('title', '')} {pt.payload.get('url', '')}".lower()
-                tok_set = set(_raw_tokens(text_l))
-                for t in tok_set:
-                    df[t] = df.get(t, 0) + 1
-                _ALL_CHUNKS_CACHE.append({
-                    "id": str(pt.id),
-                    "payload": pt.payload,
-                    "text_l": text_l,
-                    "title_url_l": title_url_l,
-                })
-            if offset is None:
-                break
-        n_docs = max(len(_ALL_CHUNKS_CACHE), 1)
-        _IDF_CACHE = {t: math.log((n_docs + 1) / (freq + 1)) + 1.0 for t, freq in df.items()}
-    return _ALL_CHUNKS_CACHE
+    with qdrant_lock:
+        if not _ALL_CHUNKS_CACHE:
+            offset = None
+            df: dict[str, int] = {}
+            while True:
+                pts, offset = qdrant.scroll(
+                    collection_name=COLLECTION_NAME,
+                    limit=200,
+                    offset=offset,
+                    with_payload=True,
+                    with_vectors=False,
+                )
+                for pt in pts:
+                    text_l = pt.payload.get("text", "").lower()
+                    title_url_l = f"{pt.payload.get('title', '')} {pt.payload.get('url', '')}".lower()
+                    tok_set = set(_raw_tokens(text_l))
+                    for t in tok_set:
+                        df[t] = df.get(t, 0) + 1
+                    _ALL_CHUNKS_CACHE.append({
+                        "id": str(pt.id),
+                        "payload": pt.payload,
+                        "text_l": text_l,
+                        "title_url_l": title_url_l,
+                    })
+                if offset is None:
+                    break
+            n_docs = max(len(_ALL_CHUNKS_CACHE), 1)
+            _IDF_CACHE = {t: math.log((n_docs + 1) / (freq + 1)) + 1.0 for t, freq in df.items()}
+        return _ALL_CHUNKS_CACHE
 
 
 def _expand_query_tokens(query: str) -> set[str]:
@@ -208,13 +213,15 @@ def retrieve_context(query: str, top_k: int = 8) -> tuple[list[dict], list[dict]
     all_chunks = _get_all_chunks()
 
     # 1. Dense vector search
-    query_vec = embedder.encode(query).tolist()
-    dense_hits = qdrant.query_points(
-        collection_name=COLLECTION_NAME,
-        query=query_vec,
-        limit=35,
-        score_threshold=SCORE_THRESHOLD,
-    ).points
+    with embedder_lock:
+        query_vec = embedder.encode(query).tolist()
+    with qdrant_lock:
+        dense_hits = qdrant.query_points(
+            collection_name=COLLECTION_NAME,
+            query=query_vec,
+            limit=35,
+            score_threshold=SCORE_THRESHOLD,
+        ).points
 
     # 2. IDF-weighted keyword + synonym search across all chunks
     q_terms = _expand_query_tokens(query)
@@ -902,3 +909,17 @@ if "_SYSTEM_PROMPT_V3" in globals():
         "under headers like 'Official update' or 'Official-style update' ? even with qualifiers like '(for reference only)'. "
         "If asked only to translate user text making college claims, provide the plain translation and clearly add that it is unverified user-provided text, not an official SISTec-GN update."
     )
+
+
+def reload_rag_caches() -> None:
+    """Clear and refresh all in-memory chunk, IDF, and fuzzy-vocabulary caches after Qdrant updates."""
+    global _ALL_CHUNKS_CACHE, _IDF_CACHE, _FUZZY_VOCAB_CACHE, _FUZZY_VOCAB_SET
+    with qdrant_lock:
+        _ALL_CHUNKS_CACHE = []
+        _IDF_CACHE = {}
+        _FUZZY_VOCAB_CACHE = []
+        _FUZZY_VOCAB_SET = set()
+        if qdrant.collection_exists(COLLECTION_NAME):
+            _get_all_chunks()
+            _FUZZY_VOCAB_CACHE = [t for t in _IDF_CACHE if len(t) >= 4 and t.isalpha()]
+            _FUZZY_VOCAB_SET = set(_FUZZY_VOCAB_CACHE)
